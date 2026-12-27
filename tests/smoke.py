@@ -238,7 +238,7 @@ function run() {const x=new App();x.foo();x.bar()}
         self.addCleanup(folder.cleanup)
         self.root = pathlib.Path(folder.name) / "project"
         self.root.mkdir()
-        self.env = dict(os.environ, TUCK_HOME=str(self.root.parent / "store"))
+        self.env = dict(os.environ, TUCK_LSP="off", TUCK_HOME=str(self.root.parent / "store"))
 
     def cli(self, *args):
         return subprocess.check_output([binary, "--root", self.root, *args],

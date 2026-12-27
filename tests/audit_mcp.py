@@ -2,6 +2,7 @@
 import asyncio
 import json
 import pathlib
+import os
 import sys
 import tempfile
 import time
@@ -16,7 +17,7 @@ from mcp.client.stdio import stdio_client
 async def audit(binary, root, reference, home):
     encoder = tiktoken.get_encoding("o200k_base")
     params = StdioServerParameters(command=str(binary), args=["--root", str(root), "serve"],
-                                   env={"TUCK_HOME":home})
+                                   env={"TUCK_HOME":home,**{k:v for k,v in os.environ.items() if k in ("TUCK_LSP","TUCK_TSGO","TUCK_TS_LSP")}})
     async with stdio_client(params) as streams, ClientSession(*streams) as client:
         await client.initialize()
         async def tool(name, **args):
@@ -37,7 +38,24 @@ async def audit(binary, root, reference, home):
             times.append(1000*(time.perf_counter()-start))
         data["median_file_ms"]=round(statistics.median(times),2)
         data["rss_index_kib"]=proc.memory_info().rss//1024
+        async def monitor():
+            while True:
+                rss = 0
+                for child in [proc,*proc.children(recursive=True)]:
+                    try:
+                        rss += child.memory_info().rss
+                    except psutil.NoSuchProcess:
+                        pass
+                data["tree_peak_kib"] = max(data.get("tree_peak_kib",0),rss//1024)
+                await asyncio.sleep(0.025)
+
         if "--baseline" not in sys.argv:
+            task = asyncio.create_task(monitor())
+            path,line,name = reference[0]["site"]
+            start=time.perf_counter()
+            await tool("graph",path=path,mode="callers",symbol=f"{name}@{line}:{reference[0]['col']}")
+            data["cold_ms"]=round((time.perf_counter()-start)*1000,1)
+            data["status"]=await tool("status")
             hits = total = returned = 0
             errors, extra, missed = [], [], []
             for case in reference:
@@ -70,6 +88,7 @@ async def audit(binary, root, reference, home):
                 returned += len(result)
                 missed.extend([case["site"],t] for t in sorted(expected-result))
                 extra.extend([case["site"],t] for t in sorted(result-expected))
+            task.cancel()
             data.update(cases=len(reference),hits=hits,expected=total,returned=returned,
                         missed=missed,extra=extra,errors=errors)
         data["rss_end_kib"]=proc.memory_info().rss//1024

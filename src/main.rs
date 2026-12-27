@@ -1,6 +1,7 @@
 mod csharp;
 mod graph;
 mod index;
+mod lsp;
 mod query;
 mod symbols;
 use anyhow::{bail, ensure, Context, Result};
@@ -143,17 +144,18 @@ fn call(db: &mut Connection, root: &Path, name: &str, a: &V) -> Result<String> {
             }
         }
         "tuck_status" => {
+            let lsp = lsp::status(db, root)?;
             return Ok(db.query_row(
                 "select count(*),(select count(*) from memory) from files",
                 [],
                 |r| {
                     Ok(format!(
-                        "files={} notes={} reindexed={changed}",
+                        "files={} notes={} reindexed={changed} lsp={lsp}",
                         r.get::<_, usize>(0)?,
                         r.get::<_, usize>(1)?
                     ))
                 },
-            )?)
+            )?);
         }
         "tuck_read" => {
             let path = query::normalize(field("path")?)?;

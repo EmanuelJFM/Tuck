@@ -332,7 +332,7 @@ impl File {
                         .and_then(|m| m.get_mut(text(var, s)))
                     {
                         if target.starts_with('!') {
-                            target.clear()
+                            *target = "reassigned:".into()
                         }
                         break;
                     }
@@ -512,13 +512,17 @@ impl File {
             self.owner(n).map_or_else(String::new, |v| v.2.clone())
         };
         let row = db
-            .prepare_cached("insert into defs(path,name,line,kind,col) values(?,?,?,?,?)")?
+            .prepare_cached(
+                "insert into defs(path,name,line,kind,col,utf16,leaf) values(?,?,?,?,?,?,?)",
+            )?
             .insert(params![
                 path,
                 name,
                 id.start_position().row + 1,
                 kind,
-                id.start_position().column + 1
+                id.start_position().column + 1,
+                crate::lsp::utf16(s, id.start_byte(), id.start_position().column),
+                local
             ])?;
         let mut bind = db.prepare_cached("insert or ignore into bindings(key,id) values(?,?)")?;
         bind.execute(params![format!("{path}#{name}"), row])?;
@@ -600,7 +604,7 @@ impl File {
                         } else {
                             ty.into()
                         };
-                        self.record(db, path, n, &key, "impl")?;
+                        self.record(db, path, n, &key, "impl", None)?;
                     }
                 }
                 return Ok(());
@@ -619,7 +623,18 @@ impl File {
                     .chars()
                     .all(|c| c.is_alphanumeric() || "._$#".contains(c))
             {
-                self.record(db, path, n, raw, kind)?;
+                let pos = if path.ends_with(".cs") {
+                    None
+                } else {
+                    let size = raw.rsplit('.').next().unwrap_or(raw).len();
+                    callee
+                        .end_position()
+                        .column
+                        .checked_sub(size)
+                        .and_then(|col| crate::lsp::utf16(s, callee.end_byte() - size, col))
+                        .map(|col| (callee.end_position().row + 1, col))
+                };
+                self.record(db, path, n, raw, kind, pos)?;
             }
         }
         Ok(())
@@ -632,6 +647,7 @@ impl File {
         n: Node,
         raw: &str,
         kind: &str,
+        position: Option<(usize, usize)>,
     ) -> Result<()> {
         let (owner, _scope, class) = if let Some(info) = self.owner(n) {
             info.clone()
@@ -680,7 +696,9 @@ impl File {
         } else if let Some((ty, _)) = member {
             resolve(ty)
         } else if let Some(binding) = found {
-            if let Some(field) = binding.strip_prefix("field:") {
+            if binding == "reassigned:" {
+                String::new()
+            } else if let Some(field) = binding.strip_prefix("field:") {
                 self.fields
                     .get(&format!("{class}.{field}"))
                     .filter(|_| !rest.is_empty())
@@ -711,8 +729,18 @@ impl File {
         } else {
             target
         };
-        db.prepare_cached("insert or ignore into sites values(?,?,?,?,?)")?
-            .execute(params![owner, kind, key, raw, n.start_position().row + 1])?;
+        db.prepare_cached("insert or ignore into sites values(?,?,?,?,?,?,?)")?
+            .execute(params![
+                owner,
+                kind,
+                key,
+                raw,
+                position.map_or(n.start_position().row + 1, |x| x.0),
+                position
+                    .filter(|_| found.is_none_or(|v| v != "reassigned:"))
+                    .map(|x| x.1),
+                raw.rsplit('.').next()
+            ])?;
         Ok(())
     }
 }

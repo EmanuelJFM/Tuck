@@ -80,8 +80,7 @@ pub fn page(
     limit: usize,
     a: &serde_json::Value,
 ) -> Result<String> {
-    let tx = db.transaction()?;
-    let path = resolve(&tx, root, input)?;
+    let path = resolve(db, root, input)?;
     let depth = a
         .get("depth")
         .map_or(
@@ -106,6 +105,10 @@ pub fn page(
         .map_or(Some(""), serde_json::Value::as_str)
         .context("INVALID_SYMBOL")?;
     ensure!(symbol.len() <= 384, "INVALID_SYMBOL");
+    if !symbol.is_empty() && matches!(mode, "calls" | "callers" | "impact" | "unresolved") {
+        crate::lsp::auto(db, root, &path, symbol, mode, depth);
+    }
+    let tx = db.transaction()?;
     if mode != "files" {
         return symbol_page(&tx, &path, mode, symbol, depth, offset, limit);
     }
@@ -153,32 +156,16 @@ fn symbol_page(
             "NO_SYMBOLS",
         );
     }
-    ensure!(!symbol.is_empty(), "SYMBOL_REQUIRED");
-    let (symbol, line, col) = match symbol.rsplit_once('@') {
-        Some((sym, pos)) => {
-            let (num, col) = match pos.split_once(':') {
-                Some((l, c)) => (l, Some(c.parse::<usize>().context("INVALID_SYMBOL")?)),
-                None => (pos, None),
-            };
-            (
-                sym,
-                Some(num.parse::<usize>().context("INVALID_SYMBOL")?),
-                col,
-            )
-        }
-        None => (symbol, None, None),
-    };
-    let mut matches=tx.prepare("select id,name=?2 from defs where path=?1 and (name=?2 or substr(name,-length(?2)-1)='.'||?2) and (?3 is null or line=?3) and (?4 is null or col=?4) order by (name=?2) desc limit 2")?;
-    let mut ids = matches.query_map(rusqlite::params![path, symbol, line, col], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))
-    })?;
-    let (id, exact) = ids.next().context("SYMBOL_NOT_FOUND")??;
-    if let Some(second) = ids.next() {
-        ensure!(exact && !second?.1, "AMBIGUOUS_SYMBOL use name@line:column");
-    }
+    let id = symbol_id(tx, path, symbol)?;
     if mode == "unresolved" {
-        let mut stmt=tx.prepare("select line,label,'?',count(*) over() from sites s where owner=?1 and kind='call' and (select count(*) from bindings b where b.key=s.target)<>1 order by line,label")?;
-        return lines(&mut stmt, [id], offset, limit, "NO_UNRESOLVED");
+        let mut stmt=tx.prepare("select line,label,'?',count(*) over() from sites s where owner=?1 and kind='call' and (select count(*) from bindings b where b.key=s.target)<>1 and not exists(select 1 from semantic sem where sem.owner=s.owner and sem.target=s.target and ?2) order by line,label")?;
+        return lines(
+            &mut stmt,
+            rusqlite::params![id, crate::lsp::enabled()],
+            offset,
+            limit,
+            "NO_UNRESOLVED",
+        );
     }
     let (from, to, kind) = match mode {
         "calls" => ("owner", "dest", "call"),
@@ -196,7 +183,7 @@ fn symbol_page(
     };
     let sql=format!("with recursive reach(id,hops,uncertain) as (
         values(?1,0,0) union
-        select e.{to},r.hops+1,(r.uncertain or e.kind='possible') from reach r join linked e on e.{from}=r.id
+        select e.{to},r.hops+1,(r.uncertain or e.kind='possible') from reach r join active_links e on e.{from}=r.id
         where {predicate} and r.hops<?2 limit 4097
     ), best as (select id,min(hops) as distance,min(uncertain) as possible from reach where hops>0 and (id<>?1 or hops=1) group by id)
     select distance,case when path=?3 then '.' else path end||':'||line,case when possible then '?'||name else name end,count(*) over(),(select count(*) from reach)
@@ -273,4 +260,31 @@ fn pack(
     }
     result.push_str(&footer(total, offset, count));
     Ok(result)
+}
+
+pub(crate) fn symbol_id(db: &Connection, path: &str, symbol: &str) -> Result<i64> {
+    ensure!(!symbol.is_empty(), "SYMBOL_REQUIRED");
+    let (symbol, line, col) = match symbol.rsplit_once('@') {
+        Some((sym, pos)) => {
+            let (num, col) = match pos.split_once(':') {
+                Some((l, c)) => (l, Some(c.parse::<usize>().context("INVALID_SYMBOL")?)),
+                None => (pos, None),
+            };
+            (
+                sym,
+                Some(num.parse::<usize>().context("INVALID_SYMBOL")?),
+                col,
+            )
+        }
+        None => (symbol, None, None),
+    };
+    let mut matches=db.prepare("select id,name=?2 from defs where path=?1 and (name=?2 or substr(name,-length(?2)-1)='.'||?2) and (?3 is null or line=?3) and (?4 is null or col=?4) order by (name=?2) desc limit 2")?;
+    let mut ids = matches.query_map(rusqlite::params![path, symbol, line, col], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))
+    })?;
+    let (id, exact) = ids.next().context("SYMBOL_NOT_FOUND")??;
+    if let Some(second) = ids.next() {
+        ensure!(exact && !second?.1, "AMBIGUOUS_SYMBOL use name@line:column");
+    }
+    Ok(id)
 }

@@ -27,6 +27,7 @@ pub fn open(root: &Path) -> Result<Connection> {
  create temp table seen(path text primary key);")?;
     db.execute_batch("pragma foreign_keys=on;")?;
     crate::graph::init(&db)?;
+    crate::lsp::attach(&db)?;
     Ok(db)
 }
 fn language(ext: &str) -> Option<Language> {
@@ -112,6 +113,7 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
     tx.execute("delete from seen", [])?;
     let (aliases, config) = crate::symbols::Paths::load(root)?;
     let mut changed = 0;
+    let mut invalidate = false;
     let walker = ignore::WalkBuilder::new(root)
         .require_git(false)
         .parents(false)
@@ -189,6 +191,7 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
                 .is_none_or(|x| x.1 != hash || x.0.rsplit(':').next() != stamp.rsplit(':').next())
             {
                 changed += 1;
+                invalidate |= MODULE_EXTS.contains(&ext) || ext == "json";
                 if old.is_some() {
                     tx.prepare_cached("delete from docs where rowid in (select rowid from docs where path match ? and path=?)")?.execute(params![format!("\"{}\"",path.replace('"',"\"\"")),path])?;
                     tx.execute("delete from imports where src=?", [path])?;
@@ -227,6 +230,9 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
     }
     if removed > 0 || changed > 0 {
         crate::symbols::reexports(&tx)?;
+    }
+    if invalidate || removed > 0 {
+        tx.execute_batch("delete from semantic;update enrichment set revision=revision+1,server='',state='pending',attempted=0,updated=0;")?;
     }
     tx.commit()?;
     Ok(changed)
