@@ -1,0 +1,215 @@
+use anyhow::{ensure, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::{fs, io::Read, path::Path};
+use tree_sitter::{Language, Parser};
+
+pub fn open(root: &Path) -> Result<Connection> {
+    let home = std::env::var_os("TUCK_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .expect("set TUCK_HOME"),
+            )
+            .join(".tuck")
+        });
+    fs::create_dir_all(&home)?;
+    let db = Connection::open(home.join(format!(
+        "{}.db",
+        blake3::hash(root.as_os_str().as_encoded_bytes())
+    )))?;
+    db.busy_timeout(std::time::Duration::from_secs(30))?;
+    db.execute_batch("pragma journal_mode=WAL; pragma cache_size=-4096;
+ create table if not exists files(path text primary key, stamp text, digest text);
+ create virtual table if not exists docs using fts5(path, line unindexed, body, names);
+ create table if not exists memory(id integer primary key, note text unique, created text default current_timestamp);
+ create temp table seen(path text primary key);")?;
+    Ok(db)
+}
+fn language(ext: &str) -> Option<Language> {
+    Some(match ext {
+        "ts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE.into(),
+        "cs" => tree_sitter_c_sharp::LANGUAGE.into(),
+        _ => return None,
+    })
+}
+fn symbols(ext: &str, s: &str) -> Vec<(usize, String)> {
+    let mut out = vec![];
+    let mut parser = Parser::new();
+    let Some(lang) = language(ext) else {
+        return out;
+    };
+    if parser.set_language(&lang).is_err() {
+        return out;
+    }
+    if let Some(tree) = parser.parse(s, None) {
+        let mut c = tree.walk();
+        loop {
+            let n = c.node();
+            if n.kind().ends_with("_declaration")
+                || matches!(
+                    n.kind(),
+                    "method_definition" | "variable_declarator" | "method_signature"
+                )
+            {
+                if let Some(name) = n.child_by_field_name("name") {
+                    if name.byte_range().len() < 128 {
+                        out.push((
+                            name.start_position().row,
+                            name.utf8_text(s.as_bytes()).unwrap_or_default().to_owned(),
+                        ))
+                    }
+                }
+            }
+            if c.goto_first_child() {
+                continue;
+            }
+            while !c.goto_next_sibling() {
+                if !c.goto_parent() {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute("delete from seen", [])?;
+    let mut changed = 0;
+    let walker = ignore::WalkBuilder::new(root)
+        .require_git(false)
+        .parents(false)
+        .git_global(false)
+        .add_custom_ignore_filename(".tuckignore")
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !matches!(
+                    e.file_name().to_str(),
+                    Some(
+                        "node_modules"
+                            | "target"
+                            | "bin"
+                            | "obj"
+                            | "dist"
+                            | "build"
+                            | "coverage"
+                            | "vendor"
+                    )
+                )
+        })
+        .build();
+    for entry in walker {
+        let e = entry?;
+        if !e.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let p = e.path();
+        let Some(path) = p.strip_prefix(root)?.to_str() else {
+            continue;
+        };
+        let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
+        if !matches!(
+            ext,
+            "ts" | "tsx"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
+                | "cs"
+                | "json"
+                | "rs"
+                | "md"
+                | "py"
+                | "go"
+                | "java"
+                | "kt"
+                | "sql"
+                | "html"
+                | "css"
+                | "toml"
+                | "yaml"
+                | "yml"
+        ) {
+            continue;
+        }
+        let lower = path.to_lowercase();
+        if [
+            "secret",
+            "credential",
+            "private_key",
+            "appsettings",
+            "package-lock.json",
+            ".min.",
+        ]
+        .iter()
+        .any(|k| lower.contains(k))
+        {
+            continue;
+        }
+        let meta = e.metadata()?;
+        if meta.len() > 1048576 {
+            continue;
+        }
+        let stamp = format!("{}:{:?}", meta.len(), meta.modified()?);
+        let old = tx
+            .query_row("select stamp,digest from files where path=?", [path], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?;
+        if old.as_ref().is_none_or(|x| x.0 != stamp) {
+            ensure!(p.canonicalize()?.starts_with(root), "outside project");
+            let mut b = vec![];
+            fs::File::open(p)?.take(1048577).read_to_end(&mut b)?;
+            if b.len() > 1048576 || b.contains(&0) {
+                continue;
+            }
+            let Ok(s) = std::str::from_utf8(&b) else {
+                continue;
+            };
+            if s.lines().any(|line| {
+                line.contains("-----BEGIN ") && line.trim_end().ends_with("PRIVATE KEY-----")
+            }) {
+                continue;
+            }
+            let hash = blake3::hash(&b).to_string();
+            if old.as_ref().is_none_or(|x| x.1 != hash) {
+                changed += 1;
+                tx.execute("delete from docs where rowid in (select rowid from docs where path match ? and path=?)",params![format!("\"{}\"",path.replace('"',"\"\"")),path])?;
+                let names = symbols(ext, s);
+                let mut lines = s.lines().enumerate().peekable();
+                while let Some(&(start, _)) = lines.peek() {
+                    let chunk = lines
+                        .by_ref()
+                        .take(24)
+                        .map(|(_, l)| l.chars().take(512).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let labels = names
+                        .iter()
+                        .filter(|(i, _)| *i >= start && *i < start + 24)
+                        .map(|(_, v)| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    tx.execute(
+                        "insert into docs values(?,?,?,?)",
+                        params![path, start + 1, chunk, labels],
+                    )?;
+                }
+            }
+            tx.execute(
+                "insert or replace into files values(?,?,?)",
+                params![path, stamp, hash],
+            )?;
+        }
+        tx.execute("insert into seen values(?)", [path])?;
+    }
+    if tx.execute("delete from files where path not in seen", [])? > 0 {
+        tx.execute("delete from docs where path not in seen", [])?;
+    }
+    tx.commit()?;
+    Ok(changed)
+}
