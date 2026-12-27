@@ -20,7 +20,7 @@ pub fn open(root: &Path) -> Result<Connection> {
         blake3::hash(root.as_os_str().as_encoded_bytes())
     )))?;
     db.busy_timeout(std::time::Duration::from_secs(30))?;
-    db.execute_batch("pragma journal_mode=WAL; pragma cache_size=-4096;
+    db.execute_batch("pragma journal_mode=WAL; pragma cache_size=-2048;
  create table if not exists files(path text primary key, stamp text, digest text);
  create virtual table if not exists docs using fts5(path, line unindexed, body, names);
  create table if not exists memory(id integer primary key, note text unique, created text default current_timestamp);
@@ -38,7 +38,13 @@ fn language(ext: &str) -> Option<Language> {
         _ => return None,
     })
 }
-fn symbols(db: &Connection, path: &str, ext: &str, s: &str) -> Result<Vec<(usize, String)>> {
+fn symbols(
+    db: &Connection,
+    path: &str,
+    ext: &str,
+    s: &str,
+    aliases: &crate::symbols::Paths,
+) -> Result<Vec<(usize, String)>> {
     let mut out = vec![];
     let mut parser = Parser::new();
     let Some(lang) = language(ext) else {
@@ -48,14 +54,28 @@ fn symbols(db: &Connection, path: &str, ext: &str, s: &str) -> Result<Vec<(usize
         return Ok(out);
     }
     if let Some(tree) = parser.parse(s, None) {
+        let mut graph = crate::symbols::File::default();
+        let mut c = tree.walk();
+        'declarations: loop {
+            graph.declare(db, path, c.node(), s, aliases)?;
+            if c.goto_first_child() {
+                continue;
+            }
+            while !c.goto_next_sibling() {
+                if !c.goto_parent() {
+                    break 'declarations;
+                }
+            }
+        }
         let mut c = tree.walk();
         let mut cs = crate::csharp::Scope::default();
         loop {
             let n = c.node();
+            graph.site(db, path, n, s)?;
             if ext == "cs" {
                 cs.collect(n, s)
             } else {
-                crate::graph::collect(db, path, n, s)?;
+                crate::graph::collect(db, path, n, s, aliases)?;
             }
             if n.kind().ends_with("_declaration")
                 || matches!(
@@ -90,6 +110,7 @@ fn symbols(db: &Connection, path: &str, ext: &str, s: &str) -> Result<Vec<(usize
 pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute("delete from seen", [])?;
+    let (aliases, config) = crate::symbols::Paths::load(root)?;
     let mut changed = 0;
     let walker = ignore::WalkBuilder::new(root)
         .require_git(false)
@@ -132,7 +153,16 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
         if meta.len() > 1048576 {
             continue;
         }
-        let stamp = format!("{}:{:?}", meta.len(), meta.modified()?);
+        let stamp = format!(
+            "{}:{:?}:{}",
+            meta.len(),
+            meta.modified()?,
+            if MODULE_EXTS.contains(&ext) {
+                config.as_str()
+            } else {
+                ""
+            }
+        );
         let old = lookup
             .query_row([path], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -154,14 +184,19 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
                 continue;
             }
             let hash = blake3::hash(&b).to_string();
-            if old.as_ref().is_none_or(|x| x.1 != hash) {
+            if old
+                .as_ref()
+                .is_none_or(|x| x.1 != hash || x.0.rsplit(':').next() != stamp.rsplit(':').next())
+            {
                 changed += 1;
                 if old.is_some() {
                     tx.prepare_cached("delete from docs where rowid in (select rowid from docs where path match ? and path=?)")?.execute(params![format!("\"{}\"",path.replace('"',"\"\"")),path])?;
                     tx.execute("delete from imports where src=?", [path])?;
                     tx.execute("delete from types where path=?", [path])?;
+                    tx.execute("delete from defs where path=?", [path])?;
+                    tx.execute("delete from forwards where path=?", [path])?;
                 }
-                let names = symbols(&tx, path, ext, s)?;
+                let names = symbols(&tx, path, ext, s, &aliases)?;
                 let mut lines = s.lines().enumerate().peekable();
                 while let Some(&(start, _)) = lines.peek() {
                     let chunk = lines
@@ -186,8 +221,12 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
         mark.execute([path])?;
     }
     drop((lookup, mark));
-    if tx.execute("delete from files where path not in seen", [])? > 0 {
-        tx.execute_batch("delete from docs where path not in seen;delete from imports where src not in seen;delete from types where path not in seen;")?;
+    let removed = tx.execute("delete from files where path not in seen", [])?;
+    if removed > 0 {
+        tx.execute_batch("delete from docs where path not in seen;delete from imports where src not in seen;delete from types where path not in seen;delete from defs where path not in seen;delete from forwards where path not in seen;")?;
+    }
+    if removed > 0 || changed > 0 {
+        crate::symbols::reexports(&tx)?;
     }
     tx.commit()?;
     Ok(changed)

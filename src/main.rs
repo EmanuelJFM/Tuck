@@ -2,6 +2,7 @@ mod csharp;
 mod graph;
 mod index;
 mod query;
+mod symbols;
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value as V};
@@ -41,8 +42,8 @@ fn tools() -> V {
         ),
         (
             "tuck_graph",
-            "Direct dependencies (->) and consumers (<-) of an indexed path",
-            json!({"path":string,"budget":budget,"cursor":{"type":"integer","minimum":0,"description":"Next offset from previous page"}}),
+            "File graph or symbol relations. Qualify methods as Class.method. Depth 1-4.",
+            json!({"path":string,"mode":{"enum":["files","symbols","calls","callers","impact","implementations","unresolved"],"type":"string"},"symbol":string,"depth":{"type":"integer","minimum":1,"maximum":4},"budget":budget,"cursor":{"type":"integer","minimum":0,"description":"Next offset from previous page"}}),
             vec!["path"],
         ),
         (
@@ -125,6 +126,7 @@ fn call(db: &mut Connection, root: &Path, name: &str, a: &V) -> Result<String> {
                 field("path")?,
                 cursor.try_into()?,
                 budget as usize * 3,
+                a,
             );
         }
         "tuck_stale" => {
@@ -324,7 +326,7 @@ fn main() -> Result<()> {
             | "stale"
             | "pin"
     ) {
-        println!("tuck [--root DIR] serve|index|status|search QUERY|context QUERY|read PATH|remember NOTE|forget NOTE|graph PATH [--budget N] [--cursor N]|pin PATH NOTE|stale");
+        println!("tuck [--root DIR] serve|index|status|search QUERY|context QUERY|read PATH|remember NOTE|forget NOTE|graph PATH [--mode files|symbols|calls|callers|impact|implementations|unresolved] [--symbol NAME] [--depth N] [--budget N] [--cursor N]|pin PATH NOTE|stale");
         return Ok(());
     }
     let mut db = index::open(&root)?;
@@ -346,7 +348,10 @@ fn main() -> Result<()> {
         let mut request = json!({});
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--budget" | "--cursor" => {
+                "--mode" | "--symbol" => {
+                    request[&arg[2..]] = json!(args.next().context("Missing value")?)
+                }
+                "--budget" | "--cursor" | "--depth" => {
                     request[&arg[2..]] =
                         json!(args.next().context("Missing number")?.parse::<u64>()?)
                 }

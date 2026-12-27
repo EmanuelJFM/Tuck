@@ -7,7 +7,7 @@ use tree_sitter::Node;
 pub fn init(db: &Connection) -> Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
     let version: i32 = tx.query_row("pragma user_version", [], |r| r.get(0))?;
-    ensure!(version <= 3, "Index from a newer Tuck version");
+    ensure!(version <= 4, "Index from a newer Tuck version");
     if version < 3 {
         // Only discard derived data. The first sync re-parses unchanged sources
         // and restores file hashes before evaluating the note anchors.
@@ -29,6 +29,10 @@ pub fn init(db: &Connection) -> Result<()> {
         update files set stamp='',digest='';
         pragma user_version=3;")?;
     }
+    if version < 4 {
+        tx.execute_batch(crate::symbols::SCHEMA)?;
+        tx.execute_batch("update files set stamp='',digest='';pragma user_version=4;")?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -47,7 +51,13 @@ fn literal<'a>(n: Node, s: &'a str) -> Option<&'a str> {
 
 // Static syntax only. File reads and build entries resolve from the workspace,
 // whereas JS modules resolve relative to the importer.
-pub fn collect(db: &Connection, path: &str, node: Node, s: &str) -> Result<()> {
+pub fn collect(
+    db: &Connection,
+    path: &str,
+    node: Node,
+    s: &str,
+    aliases: &crate::symbols::Paths,
+) -> Result<()> {
     let (source, kind) = match node.kind() {
         "import_statement" | "export_statement" => {
             let direct_type = node.child(1).is_some_and(|n| n.kind() == "type");
@@ -95,25 +105,15 @@ pub fn collect(db: &Connection, path: &str, node: Node, s: &str) -> Result<()> {
         return Ok(());
     };
     let asset = matches!(kind, "resource" | "build");
-    if !(asset || raw.starts_with("./") || raw.starts_with("../")) {
-        return Ok(());
-    }
-    let mut base = if asset {
-        std::path::PathBuf::new()
+    let resolved = if asset {
+        crate::query::normalize(raw).ok()
     } else {
-        Path::new(path).parent().unwrap_or(Path::new("")).to_owned()
+        aliases.resolve(path, raw)
     };
-    for part in raw.split('/') {
-        match part {
-            "." | "" => {}
-            ".." => {
-                if !base.pop() {
-                    return Ok(());
-                }
-            }
-            _ => base.push(part),
-        }
-    }
+    let Some(resolved) = resolved else {
+        return Ok(());
+    };
+    let base = std::path::PathBuf::from(resolved);
     let mut insert = db.prepare_cached("insert or ignore into imports values(?,?,?)")?;
     let mut add = |p: &Path, label: &str| -> Result<()> {
         if p != Path::new(path) {

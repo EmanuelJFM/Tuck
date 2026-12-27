@@ -32,6 +32,9 @@ async def check():
                     assert "Updated" in await context()
                     for n in range(10):
                         (root / f"consumer{n}.ts").write_text("import './invoice.js'")
+                    (root / "run.ts").write_text("function foo(){} function bar(){foo();}")
+                    result = await client.call_tool("tuck_graph", {"path":"run.ts","symbol":"foo","mode":"callers"})
+                    assert not result.isError and "bar" in result.content[0].text
                     records = []
                     for _ in range(10):
                         page = await client.call_tool("tuck_graph", {

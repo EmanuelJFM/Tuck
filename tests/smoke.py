@@ -4,6 +4,93 @@ binary = pathlib.Path(sys.argv.pop(1)).resolve()
 
 
 class Tuck(unittest.TestCase):
+    def test_calls_scopes_cycles_and_shadow(self):
+        (self.root / "run.ts").write_text("""
+function root(){ inner(); inner(); function inner(){ root(); } }
+function test(root:Function) { root(); }
+class A { run() { this.work(); } work() {} }
+class B { run() {} work() {} }
+""")
+        self.assertIn("root.inner", self.cli("graph", "run.ts", "--symbol", "root"))
+        self.assertIn("total=1", self.cli("graph","run.ts","--symbol","root","--depth","4"))
+        self.assertIn("NO_RESOLVED_EDGES", self.cli("graph","run.ts","--symbol","test"))
+        self.assertIn("root ?", self.cli("graph","run.ts","--symbol","test","--mode","unresolved"))
+        self.rejected("AMBIGUOUS_SYMBOL", "graph", "run.ts","--symbol","run")
+        self.assertIn("A.work", self.cli("graph","run.ts","--symbol","run@4"))
+        self.assertIn("NO_RESOLVED_EDGES", self.cli("graph","run.ts","--symbol","B.run"))
+        self.rejected("INVALID_DEPTH", "graph","run.ts","--symbol","root","--depth","5")
+
+    def test_bound_methods_and_implementation(self):
+        (self.root / "api.ts").write_text("export interface Port { send():void }")
+        (self.root / "worker.ts").write_text("""
+import type {Port} from './api';
+export class Worker implements Port { send(){} }
+class Queue { constructor(private port: Port){} deliver(){ const p=this.port; p.send(); } }
+function main(){const w=new Worker(); w.send()}
+""")
+        self.assertIn("Worker",self.cli("graph","api.ts","--mode","implementations","--symbol","Port"))
+        self.assertIn("Port.send",self.cli("graph","worker.ts","--symbol","Queue.deliver"))
+        self.assertIn("Worker.send",self.cli("graph","worker.ts","--symbol","main"))
+
+    def test_alias_reexports_and_invalidation(self):
+        config = self.root / "tsconfig.json"
+        config.write_text('{"compilerOptions":{"paths":{"@app/*":["src/*"]}}}')
+        (self.root / "src").mkdir()
+        target = self.root / "src" / "math.ts"
+        target.write_text("export function sum() {}")
+        bridge = self.root / "barrel.ts"
+        bridge.write_text("export {sum as add} from '@app/math';")
+        (self.root / "client.ts").write_text(
+            "import {add as plus} from './barrel'; export function calc(){plus()}")
+        def calls():
+            return self.cli("graph","client.ts","--symbol","calc")
+        self.assertIn("sum", calls())
+        self.assertIn("calc",self.cli("graph","src/math.ts","--mode","callers","--symbol","sum"))
+        config.write_text("{}")
+        self.assertIn("NO_RESOLVED_EDGES", calls())
+        bridge.write_text("export {sum as add} from './src/math';")
+        self.assertIn("sum", calls())
+        target.unlink()
+        self.assertIn("NO_RESOLVED_EDGES", calls())
+        target.write_text("export const sum=()=>1")
+        self.assertIn("sum", calls())
+        bridge.unlink()
+        self.assertIn("NO_RESOLVED_EDGES", calls())
+
+    def test_impact_dynamic_import(self):
+        (self.root / "lib.ts").write_text("export function api(){}")
+        (self.root / "client.ts").write_text("""
+import {api} from './lib'
+function main(){const run = config.alternate ?? api; run()}
+async function live(){const {api}=await import('./lib'); api()}
+function test(){main()}
+""")
+        args=["graph","lib.ts","--symbol","api","--mode"]
+        direct=self.cli(*args,"callers")
+        self.assertIn("live",direct)
+        self.assertNotIn(" main\n",direct)
+        impact=self.cli(*args,"impact")
+        self.assertIn("?main",impact)
+        self.assertIn("?test",impact)
+
+    def test_inherited_and_overridden(self):
+        (self.root / "base.ts").write_text("export class Base { foo(){} bar(){} }")
+        (self.root / "app.ts").write_text("""
+import {Base} from './base'
+class App extends Base { bar(){} }
+function run() {const x=new App();x.foo();x.bar()}
+""")
+        result=self.cli("graph","app.ts","--symbol","run")
+        self.assertIn("Base.foo",result)
+        self.assertIn("App.bar",result)
+        self.assertNotIn("Base.bar",result)
+
+    def test_cs_methods(self):
+        (self.root / "Port.cs").write_text("namespace N { interface IPort {void Send();} }")
+        (self.root / "App.cs").write_text("namespace N {class App: IPort {public void Send(){ Drain(); } void Drain(){} }}")
+        self.assertIn("App.Drain",self.cli("graph","App.cs","--symbol","Send"))
+        self.assertIn("App",self.cli("graph","Port.cs","--mode","implementations","--symbol","IPort"))
+
     def rejected(self, reason, *args):
         result = subprocess.run([binary, "--root", self.root, *args], env=self.env,
                                 capture_output=True, encoding="utf8")
