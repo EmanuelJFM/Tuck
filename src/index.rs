@@ -31,7 +31,7 @@ pub fn open(root: &Path) -> Result<Connection> {
 }
 fn language(ext: &str) -> Option<Language> {
     Some(match ext {
-        "ts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        "ts" | "cts" | "mts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
         "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE.into(),
         "cs" => tree_sitter_c_sharp::LANGUAGE.into(),
@@ -49,9 +49,14 @@ fn symbols(db: &Connection, path: &str, ext: &str, s: &str) -> Result<Vec<(usize
     }
     if let Some(tree) = parser.parse(s, None) {
         let mut c = tree.walk();
+        let mut cs = crate::csharp::Scope::default();
         loop {
             let n = c.node();
-            crate::graph::collect(db, path, ext, n, s)?;
+            if ext == "cs" {
+                cs.collect(n, s)
+            } else {
+                crate::graph::collect(db, path, n, s)?;
+            }
             if n.kind().ends_with("_declaration")
                 || matches!(
                     n.kind(),
@@ -72,6 +77,9 @@ fn symbols(db: &Connection, path: &str, ext: &str, s: &str) -> Result<Vec<(usize
             }
             while !c.goto_next_sibling() {
                 if !c.goto_parent() {
+                    if ext == "cs" {
+                        cs.save(db, path)?;
+                    }
                     return Ok(out);
                 }
             }
@@ -105,6 +113,8 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
                 )
         })
         .build();
+    let mut lookup = tx.prepare("select stamp,digest from files where path=?")?;
+    let mut mark = tx.prepare("insert into seen values(?)")?;
     for entry in walker {
         let e = entry?;
         if !e.file_type().is_some_and(|t| t.is_file()) {
@@ -115,42 +125,7 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
             continue;
         };
         let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
-        if !matches!(
-            ext,
-            "ts" | "tsx"
-                | "js"
-                | "jsx"
-                | "mjs"
-                | "cjs"
-                | "cs"
-                | "json"
-                | "rs"
-                | "md"
-                | "py"
-                | "go"
-                | "java"
-                | "kt"
-                | "sql"
-                | "html"
-                | "css"
-                | "toml"
-                | "yaml"
-                | "yml"
-        ) {
-            continue;
-        }
-        let lower = path.to_lowercase();
-        if [
-            "secret",
-            "credential",
-            "private_key",
-            "appsettings",
-            "package-lock.json",
-            ".min.",
-        ]
-        .iter()
-        .any(|k| lower.contains(k))
-        {
+        if !supported(ext) || excluded(path, ext) || path.chars().any(char::is_control) {
             continue;
         }
         let meta = e.metadata()?;
@@ -158,8 +133,8 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
             continue;
         }
         let stamp = format!("{}:{:?}", meta.len(), meta.modified()?);
-        let old = tx
-            .query_row("select stamp,digest from files where path=?", [path], |r| {
+        let old = lookup
+            .query_row([path], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .optional()?;
@@ -181,9 +156,11 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
             let hash = blake3::hash(&b).to_string();
             if old.as_ref().is_none_or(|x| x.1 != hash) {
                 changed += 1;
-                tx.execute("delete from docs where rowid in (select rowid from docs where path match ? and path=?)",params![format!("\"{}\"",path.replace('"',"\"\"")),path])?;
-                tx.execute("delete from imports where src=?", [path])?;
-                tx.execute("delete from types where path=?", [path])?;
+                if old.is_some() {
+                    tx.prepare_cached("delete from docs where rowid in (select rowid from docs where path match ? and path=?)")?.execute(params![format!("\"{}\"",path.replace('"',"\"\"")),path])?;
+                    tx.execute("delete from imports where src=?", [path])?;
+                    tx.execute("delete from types where path=?", [path])?;
+                }
                 let names = symbols(&tx, path, ext, s)?;
                 let mut lines = s.lines().enumerate().peekable();
                 while let Some(&(start, _)) = lines.peek() {
@@ -199,22 +176,75 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
                         .map(|(_, v)| v.as_str())
                         .collect::<Vec<_>>()
                         .join(" ");
-                    tx.execute(
-                        "insert into docs values(?,?,?,?)",
-                        params![path, start + 1, chunk, labels],
-                    )?;
+                    tx.prepare_cached("insert into docs values(?,?,?,?)")?
+                        .execute(params![path, start + 1, chunk, labels])?;
                 }
             }
-            tx.execute(
-                "insert or replace into files values(?,?,?)",
-                params![path, stamp, hash],
-            )?;
+            tx.prepare_cached("insert or replace into files values(?,?,?)")?
+                .execute(params![path, stamp, hash])?;
         }
-        tx.execute("insert into seen values(?)", [path])?;
+        mark.execute([path])?;
     }
+    drop((lookup, mark));
     if tx.execute("delete from files where path not in seen", [])? > 0 {
         tx.execute_batch("delete from docs where path not in seen;delete from imports where src not in seen;delete from types where path not in seen;")?;
     }
     tx.commit()?;
     Ok(changed)
+}
+
+pub const MODULE_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
+pub fn supported(ext: &str) -> bool {
+    MODULE_EXTS.contains(&ext)
+        || matches!(
+            ext,
+            "cs" | "json"
+                | "rs"
+                | "md"
+                | "py"
+                | "go"
+                | "java"
+                | "kt"
+                | "sql"
+                | "html"
+                | "css"
+                | "toml"
+                | "yaml"
+                | "yml"
+        )
+}
+
+fn excluded(path: &str, ext: &str) -> bool {
+    let lower = path.to_lowercase();
+    let p = Path::new(&lower);
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    if ["private_key", "appsettings", "package-lock.json", ".min."]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        return true;
+    }
+    if p.parent().is_some_and(|dir| {
+        dir.components().any(|part| {
+            matches!(
+                part.as_os_str().to_str(),
+                Some("secret" | "secrets" | "credentials")
+            )
+        })
+    }) {
+        return true;
+    }
+    if name.contains("secret") || name.contains("credential") {
+        // Keep configuration and credential dumps excluded. Allow named source classes.
+        let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+        let code = ext == "cs" || MODULE_EXTS.contains(&ext);
+        return !code
+            || ["secret", "secrets", "credential", "credentials"]
+                .iter()
+                .any(|word| {
+                    stem.split(|c: char| !c.is_alphanumeric())
+                        .any(|part| part == *word)
+                });
+    }
+    false
 }

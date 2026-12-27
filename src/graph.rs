@@ -1,82 +1,108 @@
-use anyhow::Result;
+use crate::index::MODULE_EXTS;
+use anyhow::{ensure, Result};
 use rusqlite::{params, Connection};
 use std::path::Path;
 use tree_sitter::Node;
 
-// Resolve against the current file inventory at query time, including newly added targets.
 pub fn init(db: &Connection) -> Result<()> {
-    db.execute_batch("begin immediate;
- create table if not exists imports(src text, target text, primary key(src,target)) without rowid;
- create index if not exists reverse_imports on imports(target,src);
- create table if not exists types(name text,path text,primary key(name,path)) without rowid;
- create index if not exists types_by_path on types(path);
- create table if not exists anchors(note text primary key references memory(note) on delete cascade,path text,digest text);
- create view if not exists edges as
- select src,target as dst from imports join files on files.path=target
- union all select src,types.path from imports join types on imports.target=types.name where src<>types.path;
- create view if not exists notes as select m.*,a.path,
- (a.path is not null and a.digest is not f.digest) stale from memory m left join anchors a on a.note=m.note left join files f on a.path=f.path;
- commit;")?;
-    if db.query_row("pragma user_version", [], |r| r.get::<_, i32>(0))? == 0 {
-        db.execute_batch(
-            "begin immediate; update files set stamp='',digest=''; pragma user_version=2; commit;",
-        )?;
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let version: i32 = tx.query_row("pragma user_version", [], |r| r.get(0))?;
+    ensure!(version <= 3, "Index from a newer Tuck version");
+    if version < 3 {
+        // Only discard derived data. The first sync re-parses unchanged sources
+        // and restores file hashes before evaluating the note anchors.
+        tx.execute_batch("
+        drop view if exists edges;
+        drop table if exists imports;
+        drop table if exists types;
+        create table imports(src text,target text,kind text,primary key(src,target,kind)) without rowid;
+        create index reverse_imports on imports(target,src);
+        create table types(name text,path text,primary key(name,path)) without rowid;
+        create index types_by_path on types(path);
+        create table if not exists anchors(note text primary key references memory(note) on delete cascade,path text,digest text);
+        create view edges as
+          select src,target as dst,kind from imports join files on files.path=target where kind!='cs'
+          union all select src,types.path,'module' from imports join types on imports.target=types.name
+          where kind='cs' and src<>types.path;
+        create view if not exists notes as select m.*,a.path,
+          (a.path is not null and a.digest is not f.digest) stale from memory m left join anchors a on a.note=m.note left join files f on a.path=f.path;
+        update files set stamp='',digest='';
+        pragma user_version=3;")?;
     }
+    tx.commit()?;
     Ok(())
 }
 
-pub fn collect(db: &Connection, path: &str, ext: &str, node: Node, s: &str) -> Result<()> {
-    if ext == "cs" {
-        if node.kind() != "identifier" {
-            return Ok(());
-        }
-        let id = &s[node.byte_range()];
-        if id.len() > 128 || !id.starts_with(char::is_uppercase) {
-            return Ok(());
-        }
-        let key = format!("cs:{id}");
-        if node.parent().is_some_and(|p| {
-            matches!(
-                p.kind(),
-                "class_declaration"
-                    | "interface_declaration"
-                    | "record_declaration"
-                    | "enum_declaration"
-                    | "struct_declaration"
-            ) && p.child_by_field_name("name") == Some(node)
-        }) {
-            db.execute(
-                "insert or ignore into types values(?,?)",
-                params![key, path],
-            )?;
-        } else {
-            db.execute(
-                "insert or ignore into imports values(?,?)",
-                params![path, key],
-            )?;
-        }
-        return Ok(());
+fn literal<'a>(n: Node, s: &'a str) -> Option<&'a str> {
+    if n.kind() != "string" {
+        return None;
     }
-    let source = match node.kind() {
-        "import_statement" | "export_statement" => node.child_by_field_name("source"),
-        "call_expression"
-            if node
-                .child_by_field_name("function")
-                .is_some_and(|f| matches!(&s[f.byte_range()], "require" | "import")) =>
+    let value = s[n.byte_range()].trim_matches(['"', char::from(39)]);
+    (!value.is_empty()
+        && value.len() <= 1024
+        && !value.contains([':', '\\'])
+        && !value.starts_with('/'))
+    .then_some(value)
+}
+
+// Static syntax only. File reads and build entries resolve from the workspace,
+// whereas JS modules resolve relative to the importer.
+pub fn collect(db: &Connection, path: &str, node: Node, s: &str) -> Result<()> {
+    let (source, kind) = match node.kind() {
+        "import_statement" | "export_statement" => {
+            let direct_type = node.child(1).is_some_and(|n| n.kind() == "type");
+            (
+                node.child_by_field_name("source"),
+                if direct_type { "type" } else { "module" },
+            )
+        }
+        "call_expression" => {
+            let Some(f) = node.child_by_field_name("function") else {
+                return Ok(());
+            };
+            let kind = match &s[f.byte_range()] {
+                "require" | "import" => "module",
+                "readFile"
+                | "readFileSync"
+                | "fs.readFile"
+                | "fs.readFileSync"
+                | "fs.promises.readFile" => "resource",
+                _ => return Ok(()),
+            };
+            (
+                node.child_by_field_name("arguments")
+                    .and_then(|a| a.named_child(0)),
+                kind,
+            )
+        }
+        "string"
+            if node.parent().is_some_and(|n| {
+                n.kind() == "array"
+                    && n.parent().is_some_and(|p| {
+                        p.kind() == "pair"
+                            && p.child_by_field_name("key").is_some_and(|k| {
+                                s[k.byte_range()].trim_matches(['"', char::from(39)])
+                                    == "entryPoints"
+                            })
+                    })
+            }) =>
         {
-            node.child_by_field_name("arguments")
-                .and_then(|a| a.named_child(0))
+            (Some(node), "build")
         }
-        _ => None,
+        _ => return Ok(()),
     };
-    let Some(src) = source.filter(|v| v.kind() == "string") else {
+    let Some(raw) = source.and_then(|n| literal(n, s)) else {
         return Ok(());
     };
-    let raw = s[src.byte_range()].trim_matches(['"', char::from(39)]);
-    if raw.len() > 1024 || !(raw.starts_with("./") || raw.starts_with("../")) {
+    let asset = matches!(kind, "resource" | "build");
+    if !(asset || raw.starts_with("./") || raw.starts_with("../")) {
         return Ok(());
     }
-    let mut base = Path::new(path).parent().unwrap_or(Path::new("")).to_owned();
+    let mut base = if asset {
+        std::path::PathBuf::new()
+    } else {
+        Path::new(path).parent().unwrap_or(Path::new("")).to_owned()
+    };
     for part in raw.split('/') {
         match part {
             "." | "" => {}
@@ -88,20 +114,40 @@ pub fn collect(db: &Connection, path: &str, ext: &str, node: Node, s: &str) -> R
             _ => base.push(part),
         }
     }
-    let mut insert = db.prepare_cached("insert or ignore into imports values(?,?)")?;
-    let mut add = |p: &Path| -> Result<()> {
+    let mut insert = db.prepare_cached("insert or ignore into imports values(?,?,?)")?;
+    let mut add = |p: &Path, label: &str| -> Result<()> {
         if p != Path::new(path) {
-            insert.execute(params![path, p.to_string_lossy()])?;
+            insert.execute(params![path, p.to_string_lossy(), label])?;
         }
         Ok(())
     };
-    add(&base)?;
-    if base.extension().is_some_and(|e| e == "js") {
-        add(&base.with_extension("ts"))?;
+    add(&base, kind)?;
+    if asset {
+        return Ok(());
     }
-    for e in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
-        add(Path::new(&format!("{}.{e}", base.display())))?;
-        add(&base.join(format!("index.{e}")))?;
+    match base.extension().and_then(|e| e.to_str()) {
+        Some(ext @ ("js" | "jsx" | "mjs" | "cjs")) => {
+            let variants: &[&str] = match ext {
+                "mjs" => &["mts", "d.mts"],
+                "cjs" => &["cts", "d.cts"],
+                "jsx" => &["tsx", "d.ts"],
+                _ => &["ts", "tsx", "d.ts"],
+            };
+            for v in variants {
+                add(
+                    &base.with_extension(v),
+                    if v.starts_with("d.") { "type" } else { kind },
+                )?;
+            }
+        }
+        Some(ext) if MODULE_EXTS.contains(&ext) || matches!(ext, "json" | "css") => (),
+        _ => {
+            for e in MODULE_EXTS.iter().chain(["d.ts", "d.mts", "d.cts"].iter()) {
+                let label = if e.starts_with("d.") { "type" } else { kind };
+                add(Path::new(&format!("{}.{e}", base.display())), label)?;
+                add(&base.join(format!("index.{e}")), label)?;
+            }
+        }
     }
     Ok(())
 }

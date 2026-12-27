@@ -1,5 +1,7 @@
+mod csharp;
 mod graph;
 mod index;
+mod query;
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value as V};
@@ -40,7 +42,7 @@ fn tools() -> V {
         (
             "tuck_graph",
             "Direct dependencies (->) and consumers (<-) of an indexed path",
-            json!({"path":string,"budget":budget}),
+            json!({"path":string,"budget":budget,"cursor":{"type":"integer","minimum":0,"description":"Next offset from previous page"}}),
             vec!["path"],
         ),
         (
@@ -91,11 +93,11 @@ fn call(db: &mut Connection, root: &Path, name: &str, a: &V) -> Result<String> {
             "Sensitive note"
         );
         if a.get("path").is_some() {
-            let path = field("path")?;
+            let path = query::normalize(field("path")?)?;
             index::sync(db, root)?;
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let digest: String = tx
-                .query_row("select digest from files where path=?", [path], |r| {
+                .query_row("select digest from files where path=?", [&path], |r| {
                     r.get(0)
                 })
                 .context("Path not indexed")?;
@@ -113,18 +115,17 @@ fn call(db: &mut Connection, root: &Path, name: &str, a: &V) -> Result<String> {
     let changed = index::sync(db, root)?;
     match name {
         "tuck_graph" => {
-            let path = field("path")?;
-            let mut st=db.prepare("select '->',dst from edges where src=?1 union select '<-',src from edges where dst=?1 order by 1,2 limit 256")?;
-            let mut rows = st.query([path])?;
-            while let Some(r) = rows.next()? {
-                if !append(&format!(
-                    "{} {}\n",
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?
-                )) {
-                    break;
-                }
-            }
+            let cursor = a
+                .get("cursor")
+                .map_or(Some(0), V::as_u64)
+                .context("INVALID_CURSOR")?;
+            return query::page(
+                db,
+                root,
+                field("path")?,
+                cursor.try_into()?,
+                budget as usize * 3,
+            );
         }
         "tuck_stale" => {
             let mut st = db.prepare("select path,note from notes where stale order by id desc")?;
@@ -153,7 +154,7 @@ fn call(db: &mut Connection, root: &Path, name: &str, a: &V) -> Result<String> {
             )?)
         }
         "tuck_read" => {
-            let path = field("path")?;
+            let path = query::normalize(field("path")?)?;
             let start = a
                 .get("line")
                 .map_or(Some(1), V::as_u64)
@@ -249,10 +250,15 @@ fn serve(db: &mut Connection, root: &Path) -> Result<()> {
         let p = &req["params"];
         match req["method"].as_str() {
             Some("initialize") => {
-                let v = match p["protocolVersion"].as_str() {
-                    Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18")) => v,
-                    _ => "2025-11-25",
-                };
+                let v = p["protocolVersion"]
+                    .as_str()
+                    .filter(|v| {
+                        matches!(
+                            *v,
+                            "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+                        )
+                    })
+                    .unwrap_or("2025-11-25");
                 res["result"] = json!({"protocolVersion":v,"capabilities":{"tools":{}},"serverInfo":{"name":"Tuck","version":env!("CARGO_PKG_VERSION")}})
             }
             Some("ping") => res["result"] = json!({}),
@@ -318,7 +324,7 @@ fn main() -> Result<()> {
             | "stale"
             | "pin"
     ) {
-        println!("tuck [--root DIR] serve|index|status|search QUERY|context QUERY|read PATH|remember NOTE|forget NOTE|graph PATH|pin PATH NOTE|stale");
+        println!("tuck [--root DIR] serve|index|status|search QUERY|context QUERY|read PATH|remember NOTE|forget NOTE|graph PATH [--budget N] [--cursor N]|pin PATH NOTE|stale");
         return Ok(());
     }
     let mut db = index::open(&root)?;
@@ -333,6 +339,22 @@ fn main() -> Result<()> {
                 &json!({"path":path,"note":args.collect::<Vec<_>>().join(" ")})
             )?
         );
+        return Ok(());
+    }
+    if cmd == "graph" {
+        let mut parts = vec![];
+        let mut request = json!({});
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--budget" | "--cursor" => {
+                    request[&arg[2..]] =
+                        json!(args.next().context("Missing number")?.parse::<u64>()?)
+                }
+                _ => parts.push(arg),
+            }
+        }
+        request["path"] = json!(parts.join(" "));
+        println!("{}", call(&mut db, &root, "tuck_graph", &request)?);
         return Ok(());
     }
     let arg = args.collect::<Vec<_>>().join(" ");

@@ -30,6 +30,22 @@ async def check():
                     assert await context() == "Unchanged"
                     (root / "invoice.js").write_text("class InvoiceUpdatedService {}")
                     assert "Updated" in await context()
+                    for n in range(10):
+                        (root / f"consumer{n}.ts").write_text("import './invoice.js'")
+                    records = []
+                    for _ in range(10):
+                        page = await client.call_tool("tuck_graph", {
+                            "path": "./invoice.js", "budget": 32, "cursor": len(records)})
+                        assert not page.isError
+                        *rows, meta = page.content[0].text.splitlines()
+                        assert len(page.content[0].text.encode()) <= 96
+                        records.extend(rows)
+                        if "remaining=0" in meta:
+                            break
+                        assert f"cursor={len(records)}" in meta
+                    assert records == [f"<- consumer{n}.ts" for n in range(10)]
+                    invalid = await client.call_tool("tuck_graph", {"path":"unknown.ts"})
+                    assert invalid.isError and invalid.content[0].text == "NOT_FOUND"
 
 
 asyncio.run(check())
