@@ -4,17 +4,52 @@ Memoria local e índice incremental para agentes de programación. Un ejecutable
 
 ## Instalación
 
-Requiere Rust estable (probado con 1.90), Cargo y compilador C/C++ para las dependencias nativas.
+Necesitas acceso al repositorio privado de Tuck, Git autenticado en GitHub, Rust estable con Cargo (probado con 1.90) y un compilador C/C++. En Windows usa Visual Studio Build Tools con la carga de trabajo de C++ y el SDK de Windows. En macOS usa las herramientas de línea de comandos de Xcode. En Ubuntu puedes instalar `build-essential` y `git`.
+
+### Instalar desde GitHub
+
+En PowerShell, Bash o Zsh, ejecuta este comando desde cualquier directorio. Cargo usará Git y sus credenciales locales para descargar la rama principal.
+
+```sh
+cargo --config net.git-fetch-with-cli=true install --git https://github.com/EmanuelJFM/Tuck.git --branch main --locked tuck
+```
+
+### Compilar desde una copia local
+
+Si prefieres conservar el código fuente, usa esta alternativa.
 
 ```sh
 git clone https://github.com/EmanuelJFM/Tuck.git
 cd Tuck
 cargo install --path . --locked
-tuck index
-tuck search sync
-tuck remember "El índice de Tuck se guarda fuera del proyecto"
-tuck context "índice"
 ```
+
+### Verificar e indexar tu proyecto
+
+Ejecuta `tuck` sin argumentos para ver la ayuda. Si el sistema no lo encuentra, agrega `$HOME/.cargo/bin` a PATH (en Windows, `%USERPROFILE%\.cargo\bin`) y reinicia la terminal y el editor.
+
+Desde la raíz del proyecto que quieres analizar, por ejemplo una copia local de opencode-extension-vsc, ejecuta lo siguiente.
+
+```sh
+tuck
+tuck index
+tuck status
+tuck search startEngine
+tuck graph src/host/engine/index.ts
+```
+
+En Windows usa la ruta que devuelva `tuck search`, por ejemplo `tuck graph 'src\host\engine\index.ts'` en PowerShell. Para MCP configura `serve` con una ruta absoluta como se indica abajo.
+
+### Actualizar o desinstalar
+
+Para actualizar desde GitHub, repite el comando de instalación directa con `--force`. Si instalaste desde una copia local, ejecuta estos comandos en la carpeta de Tuck.
+
+```sh
+git pull --ff-only
+cargo install --path . --locked --force
+```
+
+Para retirar el ejecutable usa `cargo uninstall tuck`. Tus índices y memorias se conservan.
 
 La raíz predeterminada es el directorio actual. Para compartir la memoria entre clientes, pasa la misma ruta absoluta con `tuck --root /ruta/proyecto status`. Cada directorio canónico tiene su propio archivo SQLite en ~/.tuck o TUCK_HOME. Las ramas del mismo directorio comparten notas. Para borrar una nota usa `tuck forget "texto exacto"`.
 
