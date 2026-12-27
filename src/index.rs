@@ -24,6 +24,7 @@ pub fn open(root: &Path) -> Result<Connection> {
  create table if not exists files(path text primary key, stamp text, digest text);
  create virtual table if not exists docs using fts5(path, line unindexed, body, names);
  create table if not exists memory(id integer primary key, note text unique, created text default current_timestamp);
+ create temp table affected(path text primary key) without rowid;
  create temp table seen(path text primary key);")?;
     db.execute_batch("pragma foreign_keys=on;")?;
     crate::graph::init(&db)?;
@@ -45,6 +46,7 @@ fn symbols(
     ext: &str,
     s: &str,
     aliases: &crate::symbols::Paths,
+    changes: &mut crate::invalidation::Changes,
 ) -> Result<Vec<(usize, String)>> {
     let mut out = vec![];
     let mut parser = Parser::new();
@@ -55,6 +57,9 @@ fn symbols(
         return Ok(out);
     }
     if let Some(tree) = parser.parse(s, None) {
+        if MODULE_EXTS.contains(&ext) {
+            changes.scope(db, path, tree.root_node(), s)?;
+        }
         let mut graph = crate::symbols::File::default();
         let mut c = tree.walk();
         'declarations: loop {
@@ -113,7 +118,7 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
     tx.execute("delete from seen", [])?;
     let (aliases, config) = crate::symbols::Paths::load(root)?;
     let mut changed = 0;
-    let mut invalidate = false;
+    let mut changes = crate::invalidation::Changes::default();
     let walker = ignore::WalkBuilder::new(root)
         .require_git(false)
         .parents(false)
@@ -191,7 +196,7 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
                 .is_none_or(|x| x.1 != hash || x.0.rsplit(':').next() != stamp.rsplit(':').next())
             {
                 changed += 1;
-                invalidate |= MODULE_EXTS.contains(&ext) || ext == "json";
+                changes.before(&tx, path)?;
                 if old.is_some() {
                     tx.prepare_cached("delete from docs where rowid in (select rowid from docs where path match ? and path=?)")?.execute(params![format!("\"{}\"",path.replace('"',"\"\"")),path])?;
                     tx.execute("delete from imports where src=?", [path])?;
@@ -199,7 +204,7 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
                     tx.execute("delete from defs where path=?", [path])?;
                     tx.execute("delete from forwards where path=?", [path])?;
                 }
-                let names = symbols(&tx, path, ext, s, &aliases)?;
+                let names = symbols(&tx, path, ext, s, &aliases, &mut changes)?;
                 let mut lines = s.lines().enumerate().peekable();
                 while let Some(&(start, _)) = lines.peek() {
                     let chunk = lines
@@ -224,16 +229,22 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
         mark.execute([path])?;
     }
     drop((lookup, mark));
-    let removed = tx.execute("delete from files where path not in seen", [])?;
-    if removed > 0 {
+    let mut removed = false;
+    {
+        let mut deleted = tx.prepare("select path from files where path not in seen")?;
+        for path in deleted.query_map([], |row| row.get::<_, String>(0))? {
+            changes.before(&tx, &path?)?;
+            removed = true;
+        }
+    }
+    if removed {
+        tx.execute("delete from files where path not in seen", [])?;
         tx.execute_batch("delete from docs where path not in seen;delete from imports where src not in seen;delete from types where path not in seen;delete from defs where path not in seen;delete from forwards where path not in seen;")?;
     }
-    if removed > 0 || changed > 0 {
+    if removed || changed > 0 {
         crate::symbols::reexports(&tx)?;
     }
-    if invalidate || removed > 0 {
-        tx.execute_batch("delete from semantic;update enrichment set revision=revision+1,server='',state='pending',attempted=0,updated=0;")?;
-    }
+    changes.apply(&tx)?;
     tx.commit()?;
     Ok(changed)
 }

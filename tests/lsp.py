@@ -61,5 +61,57 @@ async def verify():
             assert "submit" not in await graph()
             assert "submit" in await graph(mode="unresolved")
 
+            # Two disjoint subgraphs. The first reaches a method via a type-only
+            # import, a re-export and a cycle. Only the selected class changes.
+            api = root / "api.ts"
+            api.write_text("export class One { submit(){} }\nexport class Two { submit(){} }")
+            types = root / "types.ts"
+            def choose(name):
+                types.write_text(f"export type {{ {name} as Current }} from './api'\n"
+                                 "import type { Loop } from './service'\n")
+            choose("One")
+            service.write_text("import type {Current} from './types'\n"
+                               "export type Loop = unknown\n"
+                               "export function getApi():Current { throw 0 }")
+            side = root / "side.ts"
+            side.write_text("export class Side { notify(){} }\n"
+                            "function make(){return new Side()}\n"
+                            "export function push(){const x=make();x.notify()}")
+            assert "One.submit" in await graph()
+            assert "Side.notify" in await graph("side.ts", "push")
+            initial = await status()
+            assert "resolved=2/2 batch=2" in initial, initial
+
+            choose("Two")
+            # A cached direct lookup must not start a server for pending work elsewhere.
+            assert "Side.notify" in await graph("side.ts", "push")
+            partial = await status()
+            assert "lsp=pending resolved=1/1 batch=0" in partial, partial
+            assert "Two.submit" in await graph()
+            assert "resolved=2/2 batch=1" in await status()
+            assert "send" not in await graph("api.ts", "One.submit", "callers")
+            assert "send" in await graph("api.ts", "Two.submit", "callers")
+
+            types.unlink()
+            assert "resolved=1/1" in await status()
+            assert "submit" not in await graph()
+            assert "resolved=1/2 batch=1" in await status()
+            choose("One")
+            assert "One.submit" in await graph()
+            assert "resolved=2/2 batch=1" in await status()
+            (root / "README.md").unlink()
+            assert "lsp=ready" in await status()
+            (root / "tsconfig.json").write_text('{"compilerOptions":{"strict":true}}')
+            assert "lsp=pending resolved=0/0" in await status()
+            assert "Side.notify" in await graph("side.ts", "push")
+            assert "resolved=2/2 batch=2" in await status()
+            # Deleting global input must invalidate even if it defined no call sites.
+            ambient = root / "global.d.ts"
+            ambient.write_text("declare const version: string")
+            assert "resolved=0/0" in await status()
+            assert "One.submit" in await graph()
+            ambient.unlink()
+            assert "resolved=0/0" in await status()
+
 
 asyncio.run(verify())

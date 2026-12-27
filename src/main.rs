@@ -1,6 +1,7 @@
 mod csharp;
 mod graph;
 mod index;
+mod invalidation;
 mod lsp;
 mod query;
 mod symbols;

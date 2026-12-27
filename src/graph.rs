@@ -7,7 +7,7 @@ use tree_sitter::Node;
 pub fn init(db: &Connection) -> Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
     let version: i32 = tx.query_row("pragma user_version", [], |r| r.get(0))?;
-    ensure!(version <= 5, "Index from a newer Tuck version");
+    ensure!(version <= 6, "Index from a newer Tuck version");
     if version < 3 {
         // Only discard derived data. The first sync re-parses unchanged sources
         // and restores file hashes before evaluating the note anchors.
@@ -35,6 +35,9 @@ pub fn init(db: &Connection) -> Result<()> {
     }
     if version < 5 {
         tx.execute_batch(crate::lsp::MIGRATE)?;
+    }
+    if version < 6 {
+        tx.execute_batch(crate::invalidation::MIGRATE)?;
     }
     tx.commit()?;
     Ok(())

@@ -231,9 +231,7 @@ struct Site {
 }
 struct Hit {
     site: Site,
-    path: String,
-    line: u64,
-    pos: u64,
+    location: Option<(String, u64, u64)>,
 }
 fn location(v: &Value, root: &Path) -> Option<(String, u64, u64)> {
     let loc = match v.as_array().map(Vec::as_slice) {
@@ -323,14 +321,11 @@ fn batch<R: BufRead, W: Write>(
             current.clone_from(&site.path);
         }
         let v=rpc.request("textDocument/definition",json!({"textDocument":{"uri":opened},"position":{"line":site.line-1,"character":site.pos}}))?;
-        if let Some((path, line, pos)) = location(&v, &root) {
-            hits.push(Hit {
-                site,
-                path,
-                line,
-                pos,
-            })
-        }
+        // Negative answers are also cached until an input changes.
+        hits.push(Hit {
+            site,
+            location: location(&v, &root),
+        });
     }
     rpc.request("shutdown", Value::Null)?;
     rpc.send(json!({"jsonrpc":"2.0","method":"exit"}))?;
@@ -390,6 +385,17 @@ fn launch(server: Server, root: &Path, sites: Vec<Site>) -> Result<Vec<Hit>> {
     result.context("LSP timeout")?
 }
 
+fn plan(db: &Connection, key: &str) -> Result<(i64, bool, bool)> {
+    db.query_row(
+        "select revision,server<>?1,server=?1 and
+            (state='ready' or (state='failed' and unixepoch()-updated<120))
+         from enrichment",
+        [key],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .map_err(Into::into)
+}
+
 fn enrich(
     db: &mut Connection,
     root: &Path,
@@ -400,7 +406,7 @@ fn enrich(
     depth: u64,
 ) -> Result<()> {
     let key = server.key()?;
-    let (revision,done):(i64,bool)=db.query_row("select revision,server=? and (state in ('ready','limited') or unixepoch()-updated<120) from enrichment",[&key],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let (revision, reset, done) = plan(db, &key)?;
     if done {
         return Ok(());
     }
@@ -415,11 +421,11 @@ fn enrich(
     let Some(leaf) = leaf else { return Ok(()) };
     if depth == 1 && !matches!(mode, "callers" | "impact") {
         let need: bool = db.query_row(
-            "select exists(select 1 from sites s where s.owner=?
+            "select exists(select 1 from sites s where s.owner=? and (s.checked=0 or ?)
              and s.kind='call' and s.pos is not null
              and (select count(*) from bindings b where b.key=s.target)<>1
              and exists(select 1 from defs t where t.leaf=s.leaf))",
-            [id],
+            params![id, reset],
             |r| r.get(0),
         )?;
         if !need {
@@ -443,23 +449,20 @@ fn enrich(
     }
     // Recheck after taking the per-project lock. Never hold a DB write lock
     // while TypeScript is running.
-    if db.query_row(
-        "select revision<>? or (server=? and (state in ('ready','limited') or unixepoch()-updated<120)) from enrichment",
-        params![revision, key],
-        |r| r.get::<_, bool>(0),
-    )? {
+    let (current, reset, done) = plan(db, &key)?;
+    if revision != current || done {
         return Ok(());
     }
     let mut sites = {
         let mut statement = db.prepare(
             "select d.path,f.digest,s.owner,s.target,s.line,s.pos
         from sites s join defs d on d.id=s.owner join files f on f.path=d.path
-        where s.kind='call' and s.pos is not null
+        where s.kind='call' and s.pos is not null and (s.checked=0 or ?4)
         and (select count(*) from bindings b where b.key=s.target)<>1
         and exists(select 1 from defs t where t.leaf=s.leaf)
         order by (d.path=?1) desc,(s.leaf=?2) desc,d.path,s.line,s.pos limit ?3",
         )?;
-        let rows = statement.query_map(params![path, leaf, LIMIT + 1], |r| {
+        let rows = statement.query_map(params![path, leaf, LIMIT + 1, reset], |r| {
             Ok(Site {
                 path: r.get(0)?,
                 digest: r.get(1)?,
@@ -489,7 +492,9 @@ fn enrich(
     {
         return Ok(());
     }
-    tx.execute("delete from semantic", [])?;
+    if reset {
+        crate::invalidation::clear(&tx)?;
+    }
     let state = if result.is_err() {
         "failed"
     } else if limited {
@@ -502,9 +507,15 @@ fn enrich(
             "select min(id) from defs where path=? and line=? and utf16=? having count(*)=1",
         )?;
         let mut save = tx.prepare("insert or ignore into semantic values(?,?,?,?)")?;
+        let mut mark =
+            tx.prepare("update sites set checked=1 where owner=? and kind='call' and target=?")?;
         for h in hits {
+            mark.execute(params![h.site.owner, h.site.key])?;
+            let Some((path, line, pos)) = &h.location else {
+                continue;
+            };
             if let Some(dest) = lookup
-                .query_row(params![h.path, h.line, h.pos], |r| r.get::<_, i64>(0))
+                .query_row(params![path, line, pos], |r| r.get::<_, i64>(0))
                 .optional()?
             {
                 save.execute(params![h.site.owner, h.site.key, dest, h.site.line])?;
@@ -539,13 +550,14 @@ pub fn status(db: &Connection, root: &Path) -> Result<String> {
     if !enabled() {
         return Ok("off".into());
     }
-    let (mut state, attempted, hits): (String, usize, usize) = db.query_row(
-        "select state,attempted,(select count(*) from semantic) from enrichment",
+    let (mut state, batch, hits, checked): (String, usize, usize, usize) = db.query_row(
+        "select state,attempted,(select count(*) from semantic),
+         (select count(*) from sites where checked=1) from enrichment",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     if Server::find(root).is_none() {
         state = if hits == 0 { "unavailable" } else { "cached" }.into()
     }
-    Ok(format!("{state} resolved={hits}/{attempted}"))
+    Ok(format!("{state} resolved={hits}/{checked} batch={batch}"))
 }

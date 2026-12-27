@@ -729,7 +729,7 @@ impl File {
         } else {
             target
         };
-        db.prepare_cached("insert or ignore into sites values(?,?,?,?,?,?,?)")?
+        db.prepare_cached("insert or ignore into sites(owner,kind,target,label,line,pos,leaf) values(?,?,?,?,?,?,?)")?
             .execute(params![
                 owner,
                 kind,
