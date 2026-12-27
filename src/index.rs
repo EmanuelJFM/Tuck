@@ -25,6 +25,8 @@ pub fn open(root: &Path) -> Result<Connection> {
  create virtual table if not exists docs using fts5(path, line unindexed, body, names);
  create table if not exists memory(id integer primary key, note text unique, created text default current_timestamp);
  create temp table seen(path text primary key);")?;
+    db.execute_batch("pragma foreign_keys=on;")?;
+    crate::graph::init(&db)?;
     Ok(db)
 }
 fn language(ext: &str) -> Option<Language> {
@@ -36,19 +38,20 @@ fn language(ext: &str) -> Option<Language> {
         _ => return None,
     })
 }
-fn symbols(ext: &str, s: &str) -> Vec<(usize, String)> {
+fn symbols(db: &Connection, path: &str, ext: &str, s: &str) -> Result<Vec<(usize, String)>> {
     let mut out = vec![];
     let mut parser = Parser::new();
     let Some(lang) = language(ext) else {
-        return out;
+        return Ok(out);
     };
     if parser.set_language(&lang).is_err() {
-        return out;
+        return Ok(out);
     }
     if let Some(tree) = parser.parse(s, None) {
         let mut c = tree.walk();
         loop {
             let n = c.node();
+            crate::graph::collect(db, path, ext, n, s)?;
             if n.kind().ends_with("_declaration")
                 || matches!(
                     n.kind(),
@@ -69,12 +72,12 @@ fn symbols(ext: &str, s: &str) -> Vec<(usize, String)> {
             }
             while !c.goto_next_sibling() {
                 if !c.goto_parent() {
-                    return out;
+                    return Ok(out);
                 }
             }
         }
     }
-    out
+    Ok(out)
 }
 pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -179,7 +182,9 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
             if old.as_ref().is_none_or(|x| x.1 != hash) {
                 changed += 1;
                 tx.execute("delete from docs where rowid in (select rowid from docs where path match ? and path=?)",params![format!("\"{}\"",path.replace('"',"\"\"")),path])?;
-                let names = symbols(ext, s);
+                tx.execute("delete from imports where src=?", [path])?;
+                tx.execute("delete from types where path=?", [path])?;
+                let names = symbols(&tx, path, ext, s)?;
                 let mut lines = s.lines().enumerate().peekable();
                 while let Some(&(start, _)) = lines.peek() {
                     let chunk = lines
@@ -208,7 +213,7 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
         tx.execute("insert into seen values(?)", [path])?;
     }
     if tx.execute("delete from files where path not in seen", [])? > 0 {
-        tx.execute("delete from docs where path not in seen", [])?;
+        tx.execute_batch("delete from docs where path not in seen;delete from imports where src not in seen;delete from types where path not in seen;")?;
     }
     tx.commit()?;
     Ok(changed)

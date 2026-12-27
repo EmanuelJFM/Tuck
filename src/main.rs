@@ -1,3 +1,4 @@
+mod graph;
 mod index;
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::Connection;
@@ -11,7 +12,7 @@ fn tools() -> V {
     let string = json!({"type":"string"});
     let budget = json!({"type":"integer","minimum":32,"maximum":8000,"description":"Approximate tokens (3 bytes each)"});
     let mut list = vec![];
-    for (name, desc, props, required) in [
+    for (name, desc, mut props, required) in [
         (
             "tuck_context",
             "Ranked snippets and project notes",
@@ -33,8 +34,20 @@ fn tools() -> V {
         (
             "tuck_remember",
             "Save a short project decision locally",
-            json!({"note":string}),
+            json!({"note":string,"path":string}),
             vec!["note"],
+        ),
+        (
+            "tuck_graph",
+            "Direct dependencies (->) and consumers (<-) of an indexed path",
+            json!({"path":string,"budget":budget}),
+            vec!["path"],
+        ),
+        (
+            "tuck_stale",
+            "Review outdated file-linked notes",
+            json!({"budget":budget}),
+            vec![],
         ),
         (
             "tuck_status",
@@ -43,6 +56,9 @@ fn tools() -> V {
             vec![],
         ),
     ] {
+        if !matches!(name, "tuck_status" | "tuck_remember") {
+            props["dedupe"] = json!({"type":"boolean","description":"Return Unchanged for repeated results in this session"});
+        }
         list.push(json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}}))
     }
     json!({"tools":list})
@@ -74,11 +90,55 @@ fn call(db: &mut Connection, root: &Path, name: &str, a: &V) -> Result<String> {
             !note.contains("PRIVATE KEY") && !note.contains("ghp_"),
             "Sensitive note"
         );
-        db.execute("insert or ignore into memory(note) values(?)", [note])?;
+        if a.get("path").is_some() {
+            let path = field("path")?;
+            index::sync(db, root)?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let digest: String = tx
+                .query_row("select digest from files where path=?", [path], |r| {
+                    r.get(0)
+                })
+                .context("Path not indexed")?;
+            tx.execute("insert or ignore into memory(note) values(?)", [note])?;
+            tx.execute(
+                "insert or replace into anchors values(?,?,?)",
+                rusqlite::params![note, path, digest],
+            )?;
+            tx.commit()?;
+        } else {
+            db.execute("insert or ignore into memory(note) values(?)", [note])?;
+        }
         return Ok("Saved".into());
     }
     let changed = index::sync(db, root)?;
     match name {
+        "tuck_graph" => {
+            let path = field("path")?;
+            let mut st=db.prepare("select '->',dst from edges where src=?1 union select '<-',src from edges where dst=?1 order by 1,2 limit 256")?;
+            let mut rows = st.query([path])?;
+            while let Some(r) = rows.next()? {
+                if !append(&format!(
+                    "{} {}\n",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?
+                )) {
+                    break;
+                }
+            }
+        }
+        "tuck_stale" => {
+            let mut st = db.prepare("select path,note from notes where stale order by id desc")?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                if !append(&format!(
+                    "{}: {}\n",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?
+                )) {
+                    break;
+                }
+            }
+        }
         "tuck_status" => {
             return Ok(db.query_row(
                 "select count(*),(select count(*) from memory) from files",
@@ -122,7 +182,8 @@ fn call(db: &mut Connection, root: &Path, name: &str, a: &V) -> Result<String> {
                 .collect::<Vec<_>>();
             ensure!(!terms.is_empty(), "Use words");
             if name == "tuck_context" {
-                let mut st = db.prepare("select note from memory order by id desc")?;
+                let mut st =
+                    db.prepare("select note from notes where not stale order by id desc")?;
                 let mut count = 0;
                 for row in st.query_map([], |r| r.get::<_, String>(0))? {
                     let note = row?;
@@ -148,7 +209,14 @@ fn call(db: &mut Connection, root: &Path, name: &str, a: &V) -> Result<String> {
                 .join(" OR ");
             let mut st=db.prepare("select path,line,names,snippet(docs,2,'','','…',42) from docs where docs match ? order by bm25(docs,3,0,1,6) limit 40")?;
             let mut rows = st.query([expr])?;
+            let mut paths = std::collections::HashSet::new();
             while let Some(r) = rows.next()? {
+                if name == "tuck_context"
+                    && terms.len() == 1
+                    && !paths.insert(r.get::<_, String>(0)?)
+                {
+                    continue;
+                }
                 let detail = if name == "tuck_search" { 2 } else { 3 };
                 if !append(&format!(
                     "{}:{} {}\n",
@@ -169,6 +237,7 @@ fn call(db: &mut Connection, root: &Path, name: &str, a: &V) -> Result<String> {
     })
 }
 fn serve(db: &mut Connection, root: &Path) -> Result<()> {
+    let mut recent = std::collections::VecDeque::new();
     for line in io::stdin().lock().lines() {
         let parsed = serde_json::from_str::<V>(&line?);
         let valid = parsed.is_ok();
@@ -189,12 +258,29 @@ fn serve(db: &mut Connection, root: &Path) -> Result<()> {
             Some("ping") => res["result"] = json!({}),
             Some("tools/list") => res["result"] = tools(),
             Some("tools/call") => {
-                let result = call(
+                let mut result = call(
                     db,
                     root,
                     p["name"].as_str().unwrap_or_default(),
                     &p["arguments"],
                 );
+                if p["arguments"]["dedupe"] == true
+                    && !matches!(p["name"].as_str(), Some("tuck_remember" | "tuck_status"))
+                {
+                    if let Ok(text) = &mut result {
+                        let key = blake3::hash(p.to_string().as_bytes());
+                        let value = blake3::hash(text.as_bytes());
+                        if let Some(pos) = recent.iter().position(|&(k, _)| k == key) {
+                            if recent.remove(pos) == Some((key, value)) {
+                                *text = "Unchanged".into();
+                            }
+                        }
+                        recent.push_back((key, value));
+                        if recent.len() > 64 {
+                            recent.pop_front();
+                        }
+                    }
+                }
                 res["result"] = json!({"isError":result.is_err(),"content":[{"type":"text","text":result.unwrap_or_else(|e|e.to_string())}]});
             }
             Some(_) => res["error"] = json!({"code":-32601,"message":"Unknown method"}),
@@ -220,12 +306,35 @@ fn main() -> Result<()> {
     let cmd = args.next().unwrap_or_default();
     if !matches!(
         cmd.as_str(),
-        "serve" | "index" | "status" | "context" | "search" | "read" | "remember" | "forget"
+        "serve"
+            | "index"
+            | "status"
+            | "context"
+            | "search"
+            | "read"
+            | "remember"
+            | "forget"
+            | "graph"
+            | "stale"
+            | "pin"
     ) {
-        println!("tuck [--root DIR] serve|index|status|search QUERY|context QUERY|read PATH|remember NOTE|forget NOTE");
+        println!("tuck [--root DIR] serve|index|status|search QUERY|context QUERY|read PATH|remember NOTE|forget NOTE|graph PATH|pin PATH NOTE|stale");
         return Ok(());
     }
     let mut db = index::open(&root)?;
+    if cmd == "pin" {
+        let path = args.next().context("Missing path")?;
+        println!(
+            "{}",
+            call(
+                &mut db,
+                &root,
+                "tuck_remember",
+                &json!({"path":path,"note":args.collect::<Vec<_>>().join(" ")})
+            )?
+        );
+        return Ok(());
+    }
     let arg = args.collect::<Vec<_>>().join(" ");
     if cmd == "serve" {
         return serve(&mut db, &root);
@@ -244,7 +353,11 @@ fn main() -> Result<()> {
             &mut db,
             &root,
             &format!("tuck_{name}"),
-            &json!({"query":arg,"note":arg,"path":arg})
+            &if cmd == "remember" {
+                json!({"note":arg})
+            } else {
+                json!({"query":arg,"path":arg})
+            }
         )?
     );
     Ok(())

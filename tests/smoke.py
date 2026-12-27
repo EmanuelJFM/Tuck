@@ -4,6 +4,43 @@ binary = pathlib.Path(sys.argv.pop(1)).resolve()
 
 
 class Tuck(unittest.TestCase):
+    def test_graph(self):
+        main = self.root / "main.ts"
+        main.write_text("import { run } from './lib';")
+        self.assertIn("No matches", self.cli("graph", "main.ts"))
+        lib = self.root / "lib.ts"
+        lib.write_text("export function run() {}")
+        self.assertIn("-> lib.ts", self.cli("graph", "main.ts"))
+        self.assertIn("<- main.ts", self.cli("graph", "lib.ts"))
+        main.write_text("export const a = 1")
+        self.assertIn("No matches", self.cli("graph", "lib.ts"))
+        main.write_text("const l = require('./lib')")
+        self.assertIn("-> lib.ts", self.cli("graph", "main.ts"))
+        lib.unlink()
+        self.assertIn("No matches", self.cli("graph", "main.ts"))
+
+    def test_cs(self):
+        (self.root / "Api.cs").write_text("class Api { IBilling service; }")
+        (self.root / "Lib.cs").write_text("interface IBilling {}")
+        self.assertIn("-> Lib.cs", self.cli("graph", "Api.cs"))
+        self.assertIn("<- Api.cs", self.cli("graph", "Lib.cs"))
+
+    def test_stale(self):
+        path = self.root / "file.ts"
+        path.write_text("export const data = 1")
+        note = "Decision: no Stripe"
+        self.cli("pin", path.name, note)
+        self.assertIn(note, self.cli("context", "Stripe"))
+        path.write_text("export const data = 100")
+        self.assertNotIn(note, self.cli("context", "Stripe"))
+        self.assertIn(note, self.cli("stale"))
+        self.cli("pin", path.name, note)
+        self.assertIn(note, self.cli("context", "Stripe"))
+        path.unlink()
+        self.assertIn(note, self.cli("stale"))
+        self.cli("forget", note)
+        self.assertNotIn(note, self.cli("stale"))
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -13,7 +50,7 @@ class Tuck(unittest.TestCase):
 
     def cli(self, *args):
         return subprocess.check_output([binary, "--root", self.root, *args],
-                                       env=self.env, text=True)
+                                       env=self.env, encoding="utf8")
 
     def test_incremental(self):
         path = self.root / "service.ts"
@@ -67,7 +104,7 @@ class Tuck(unittest.TestCase):
                                          env=self.env,input=data,encoding="utf8")
         init, tools, read, bad, saved = [json.loads(s)["result"] for s in output.splitlines()]
         self.assertEqual(init["protocolVersion"],"2025-06-18")
-        self.assertEqual(len(tools["tools"]),5)
+        self.assertEqual(len(tools["tools"]),7)
         text = read["content"][0]["text"]
         self.assertIn("Invoice", text)
         self.assertLessEqual(len(text.encode()),96)
