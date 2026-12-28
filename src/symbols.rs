@@ -623,7 +623,7 @@ impl File {
                     .chars()
                     .all(|c| c.is_alphanumeric() || "._$#".contains(c))
             {
-                let pos = if path.ends_with(".cs") {
+                let pos = if path.ends_with(".cs") || path.ends_with(".vue") {
                     None
                 } else {
                     let size = raw.rsplit('.').next().unwrap_or(raw).len();

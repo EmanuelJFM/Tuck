@@ -1,7 +1,8 @@
+use crate::languages::Format;
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{fs, io::Read, path::Path};
-use tree_sitter::{Language, Parser};
+use tree_sitter::Parser;
 
 pub fn open(root: &Path) -> Result<Connection> {
     let home = std::env::var_os("TUCK_HOME")
@@ -31,87 +32,106 @@ pub fn open(root: &Path) -> Result<Connection> {
     crate::lsp::attach(&db)?;
     Ok(db)
 }
-fn language(ext: &str) -> Option<Language> {
-    Some(match ext {
-        "ts" | "cts" | "mts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
-        "js" | "jsx" | "mjs" | "cjs" => tree_sitter_javascript::LANGUAGE.into(),
-        "cs" => tree_sitter_c_sharp::LANGUAGE.into(),
-        _ => return None,
-    })
-}
 fn symbols(
     db: &Connection,
     path: &str,
-    ext: &str,
+    format: Format,
     s: &str,
     aliases: &crate::symbols::Paths,
     changes: &mut crate::invalidation::Changes,
 ) -> Result<Vec<(usize, String)>> {
-    let mut out = vec![];
-    let mut parser = Parser::new();
-    let Some(lang) = language(ext) else {
-        return Ok(out);
+    let Some(lang) = format.grammar() else {
+        return Ok(vec![]);
     };
-    if parser.set_language(&lang).is_err() {
-        return Ok(out);
+    let mut parser = Parser::new();
+    parser.set_language(&lang)?;
+    let Some(tree) = parser.parse(s, None) else {
+        return Ok(vec![]);
+    };
+    if format == Format::Vue {
+        let scripts = crate::vue::scripts(db, path, tree.root_node(), s, aliases)?;
+        drop(tree);
+        let mut names = vec![];
+        for (script, range) in scripts {
+            parser.set_language(&script.grammar().expect("script grammar"))?;
+            parser.set_included_ranges(&[range])?;
+            if let Some(block) = parser.parse(s, None) {
+                names.extend(script_symbols(db, path, s, aliases, &block, false)?);
+            }
+        }
+        return Ok(names);
     }
-    if let Some(tree) = parser.parse(s, None) {
-        if MODULE_EXTS.contains(&ext) {
-            changes.scope(db, path, tree.root_node(), s)?;
+    if !matches!(
+        format,
+        Format::Js | Format::Ts | Format::Tsx | Format::Csharp
+    ) {
+        return crate::polyglot::collect(db, path, format, s, &tree);
+    }
+    if format != Format::Csharp {
+        changes.scope(db, path, tree.root_node(), s)?;
+    }
+    script_symbols(db, path, s, aliases, &tree, format == Format::Csharp)
+}
+
+fn script_symbols(
+    db: &Connection,
+    path: &str,
+    s: &str,
+    aliases: &crate::symbols::Paths,
+    tree: &tree_sitter::Tree,
+    csharp: bool,
+) -> Result<Vec<(usize, String)>> {
+    let mut out = vec![];
+    let mut graph = crate::symbols::File::default();
+    let mut c = tree.walk();
+    'declarations: loop {
+        graph.declare(db, path, c.node(), s, aliases)?;
+        if c.goto_first_child() {
+            continue;
         }
-        let mut graph = crate::symbols::File::default();
-        let mut c = tree.walk();
-        'declarations: loop {
-            graph.declare(db, path, c.node(), s, aliases)?;
-            if c.goto_first_child() {
-                continue;
-            }
-            while !c.goto_next_sibling() {
-                if !c.goto_parent() {
-                    break 'declarations;
-                }
-            }
-        }
-        let mut c = tree.walk();
-        let mut cs = crate::csharp::Scope::default();
-        loop {
-            let n = c.node();
-            graph.site(db, path, n, s)?;
-            if ext == "cs" {
-                cs.collect(n, s)
-            } else {
-                crate::graph::collect(db, path, n, s, aliases)?;
-            }
-            if n.kind().ends_with("_declaration")
-                || matches!(
-                    n.kind(),
-                    "method_definition" | "variable_declarator" | "method_signature"
-                )
-            {
-                if let Some(name) = n.child_by_field_name("name") {
-                    if name.byte_range().len() < 128 {
-                        out.push((
-                            name.start_position().row,
-                            name.utf8_text(s.as_bytes()).unwrap_or_default().to_owned(),
-                        ))
-                    }
-                }
-            }
-            if c.goto_first_child() {
-                continue;
-            }
-            while !c.goto_next_sibling() {
-                if !c.goto_parent() {
-                    if ext == "cs" {
-                        cs.save(db, path)?;
-                    }
-                    return Ok(out);
-                }
+        while !c.goto_next_sibling() {
+            if !c.goto_parent() {
+                break 'declarations;
             }
         }
     }
-    Ok(out)
+    let mut c = tree.walk();
+    let mut cs = crate::csharp::Scope::default();
+    loop {
+        let n = c.node();
+        graph.site(db, path, n, s)?;
+        if csharp {
+            cs.collect(n, s)
+        } else {
+            crate::graph::collect(db, path, n, s, aliases)?;
+        }
+        if n.kind().ends_with("_declaration")
+            || matches!(
+                n.kind(),
+                "method_definition" | "variable_declarator" | "method_signature"
+            )
+        {
+            if let Some(name) = n.child_by_field_name("name") {
+                if name.byte_range().len() < 128 {
+                    out.push((
+                        name.start_position().row,
+                        name.utf8_text(s.as_bytes()).unwrap_or_default().to_owned(),
+                    ))
+                }
+            }
+        }
+        if c.goto_first_child() {
+            continue;
+        }
+        while !c.goto_next_sibling() {
+            if !c.goto_parent() {
+                if csharp {
+                    cs.save(db, path)?;
+                }
+                return Ok(out);
+            }
+        }
+    }
 }
 pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -126,6 +146,7 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
         .add_custom_ignore_filename(".tuckignore")
         .filter_entry(|e| {
             e.depth() == 0
+                || e.path().ends_with("src/bin")
                 || !matches!(
                     e.file_name().to_str(),
                     Some(
@@ -137,6 +158,10 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
                             | "build"
                             | "coverage"
                             | "vendor"
+                            | "venv"
+                            | "__pycache__"
+                            | "Pods"
+                            | "DerivedData"
                     )
                 )
         })
@@ -153,7 +178,10 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
             continue;
         };
         let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
-        if !supported(ext) || excluded(path, ext) || path.chars().any(char::is_control) {
+        let Some(format) = Format::detect(p) else {
+            continue;
+        };
+        if excluded(path, ext) || path.chars().any(char::is_control) {
             continue;
         }
         let meta = e.metadata()?;
@@ -164,7 +192,7 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
             "{}:{:?}:{}",
             meta.len(),
             meta.modified()?,
-            if MODULE_EXTS.contains(&ext) {
+            if MODULE_EXTS.contains(&ext) || format == Format::Vue {
                 config.as_str()
             } else {
                 ""
@@ -204,7 +232,7 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
                     tx.execute("delete from defs where path=?", [path])?;
                     tx.execute("delete from forwards where path=?", [path])?;
                 }
-                let names = symbols(&tx, path, ext, s, &aliases, &mut changes)?;
+                let names = symbols(&tx, path, format, s, &aliases, &mut changes)?;
                 let mut lines = s.lines().enumerate().peekable();
                 while let Some(&(start, _)) = lines.peek() {
                     let chunk = lines
@@ -250,33 +278,28 @@ pub fn sync(db: &mut Connection, root: &Path) -> Result<usize> {
 }
 
 pub const MODULE_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
-pub fn supported(ext: &str) -> bool {
-    MODULE_EXTS.contains(&ext)
-        || matches!(
-            ext,
-            "cs" | "json"
-                | "rs"
-                | "md"
-                | "py"
-                | "go"
-                | "java"
-                | "kt"
-                | "sql"
-                | "html"
-                | "css"
-                | "toml"
-                | "yaml"
-                | "yml"
-        )
-}
-
 fn excluded(path: &str, ext: &str) -> bool {
     let lower = path.to_lowercase();
     let p = Path::new(&lower);
     let name = p.file_name().unwrap_or_default().to_string_lossy();
-    if ["private_key", "appsettings", "package-lock.json", ".min."]
-        .iter()
-        .any(|s| lower.contains(s))
+    if [
+        "private_key",
+        "composer.lock",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "bun.lock",
+        "npm-shrinkwrap.json",
+        "id_rsa",
+        "id_ed25519",
+        "kubeconfig",
+        "service-account",
+        "keystore",
+        "appsettings",
+        "package-lock.json",
+        ".min.",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
     {
         return true;
     }

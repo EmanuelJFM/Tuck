@@ -7,7 +7,7 @@ use tree_sitter::Node;
 pub fn init(db: &Connection) -> Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
     let version: i32 = tx.query_row("pragma user_version", [], |r| r.get(0))?;
-    ensure!(version <= 6, "Index from a newer Tuck version");
+    ensure!(version <= 7, "Index from a newer Tuck version");
     if version < 3 {
         // Only discard derived data. The first sync re-parses unchanged sources
         // and restores file hashes before evaluating the note anchors.
@@ -38,6 +38,18 @@ pub fn init(db: &Connection) -> Result<()> {
     }
     if version < 6 {
         tx.execute_batch(crate::invalidation::MIGRATE)?;
+    }
+    if version < 7 {
+        // Rebuild derived data once for new parsers and changed module resolution.
+        tx.execute_batch("
+            drop view edges;
+            create view edges as
+              select src,target as dst,kind from imports join files on files.path=target
+              where kind not in ('cs','nominal')
+              union all select src,types.path,'module' from imports join types on imports.target=types.name
+              where kind in ('cs','nominal') and src<>types.path;
+            update files set stamp='',digest='';
+            pragma user_version=7;")?;
     }
     tx.commit()?;
     Ok(())
@@ -119,7 +131,12 @@ pub fn collect(
     let Some(resolved) = resolved else {
         return Ok(());
     };
-    let base = std::path::PathBuf::from(resolved);
+    module_edge(db, path, &resolved, kind)
+}
+
+pub fn module_edge(db: &Connection, path: &str, resolved: &str, kind: &str) -> Result<()> {
+    let asset = matches!(kind, "resource" | "build");
+    let base = Path::new(resolved);
     let mut insert = db.prepare_cached("insert or ignore into imports values(?,?,?)")?;
     let mut add = |p: &Path, label: &str| -> Result<()> {
         if p != Path::new(path) {
@@ -127,7 +144,7 @@ pub fn collect(
         }
         Ok(())
     };
-    add(&base, kind)?;
+    add(base, kind)?;
     if asset {
         return Ok(());
     }
@@ -146,9 +163,12 @@ pub fn collect(
                 )?;
             }
         }
-        Some(ext) if MODULE_EXTS.contains(&ext) || matches!(ext, "json" | "css") => (),
+        Some(ext) if MODULE_EXTS.contains(&ext) || matches!(ext, "json" | "css" | "vue") => (),
         _ => {
-            for e in MODULE_EXTS.iter().chain(["d.ts", "d.mts", "d.cts"].iter()) {
+            for e in MODULE_EXTS
+                .iter()
+                .chain(["d.ts", "d.mts", "d.cts", "vue"].iter())
+            {
                 let label = if e.starts_with("d.") { "type" } else { kind };
                 add(Path::new(&format!("{}.{e}", base.display())), label)?;
                 add(&base.join(format!("index.{e}")), label)?;

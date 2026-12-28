@@ -21,6 +21,7 @@ jobs:
       - run: python -m pip install "mcp>=1.12,<2"
       - run: python tests/smoke.py target/release/tuck${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: python tests/client.py target/release/tuck${{ runner.os == 'Windows' && '.exe' || '' }}
+      - run: python tests/languages.py target/release/tuck${{ runner.os == 'Windows' && '.exe' || '' }}
       - name: Test automatic TypeScript LSP over MCP
         if: runner.os == 'Linux'
         run: |

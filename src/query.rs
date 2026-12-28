@@ -55,7 +55,7 @@ fn resolve(db: &Connection, root: &Path, input: &str) -> Result<String> {
         anyhow::bail!("NO_INDEX_MODULE")
     }
     ensure!(
-        index::supported(current.extension().and_then(|e| e.to_str()).unwrap_or("")),
+        crate::languages::Format::detect(&current).is_some(),
         "UNSUPPORTED"
     );
     anyhow::bail!("EXCLUDED")
