@@ -2,13 +2,15 @@
 
 Memoria local e índice incremental para agentes de programación. Un ejecutable Rust con SQLite FTS5 integrado. Funciona sin cuentas, embeddings ni servicios de red.
 
+Tuck es de código abierto y se distribuye bajo la [licencia MIT](LICENSE).
+
 ## Instalación
 
-Necesitas acceso al repositorio privado de Tuck, Git autenticado en GitHub, Rust estable con Cargo (probado con 1.90) y un compilador C/C++. En Windows usa Visual Studio Build Tools con la carga de trabajo de C++ y el SDK de Windows. En macOS usa las herramientas de línea de comandos de Xcode. En Ubuntu puedes instalar `build-essential` y `git`.
+Necesitas Git, Rust estable con Cargo (probado con 1.90) y un compilador C/C++. En Windows usa Visual Studio Build Tools con la carga de trabajo de C++ y el SDK de Windows. En macOS usa las herramientas de línea de comandos de Xcode. En Ubuntu puedes instalar `build-essential` y `git`.
 
 ### Instalar desde GitHub
 
-En PowerShell, Bash o Zsh, ejecuta este comando desde cualquier directorio. Cargo usará Git y sus credenciales locales para descargar la rama principal.
+En PowerShell, Bash o Zsh, ejecuta este comando desde cualquier directorio. Cargo usará Git para descargar la rama principal.
 
 ```sh
 cargo --config net.git-fetch-with-cli=true install --git https://github.com/EmanuelJFM/Tuck.git --branch main --locked tuck
